@@ -1,0 +1,318 @@
+<?php
+/**
+ * Plugin Name: LiteWebP
+ * Description: Resize and convert new image uploads to WebP before WordPress generates thumbnails. Existing media is untouched.
+ * Version: 0.1.3
+ * Requires at least: 6.2
+ * Requires PHP: 7.4
+ * License: GPL-2.0-or-later
+ * Text Domain: litewebp
+ */
+if (!defined('ABSPATH')) { exit; }
+
+final class LiteWebP {
+    const LARGE_JPEG_MAX_PIXELS = 200000000;
+    const LARGE_JPEG_DECODE_MAX_PIXELS = 32000000;
+    const LARGE_JPEG_OUTPUT_MAX_PIXELS = 16000000;
+    // Retain the original option key to preserve settings during the rename.
+    const OPTION = 'litewebs_settings';
+    public static function defaults() {
+        return ['width'=>2560, 'height'=>2560, 'quality'=>82, 'jpeg'=>1, 'png'=>1, 'resize_webp'=>1, 'convert'=>1];
+    }
+    public static function settings() {
+        return wp_parse_args(get_option(self::OPTION, []), self::defaults());
+    }
+    public static function init() {
+        add_filter('wp_handle_upload', [__CLASS__, 'process'], 20, 2);
+        add_action('admin_menu', [__CLASS__, 'menu']);
+        add_action('admin_init', [__CLASS__, 'register']);
+        add_action('admin_notices', [__CLASS__, 'engine_notice']);
+        add_filter('plugin_action_links_' . plugin_basename(__FILE__), [__CLASS__, 'links']);
+    }
+    public static function links($links) {
+        array_unshift($links, '<a href="' . esc_url(admin_url('options-general.php?page=litewebp')) . '">Settings</a>');
+        return $links;
+    }
+    public static function sanitize($input) {
+        $input = is_array($input) ? $input : [];
+        $out = self::defaults();
+        foreach (['width','height'] as $key) {
+            $out[$key] = max(320, min(8192, absint($input[$key] ?? 2560)));
+        }
+        $out['quality'] = max(1, min(100, absint($input['quality'] ?? 82)));
+        foreach (['jpeg','png','resize_webp','convert'] as $key) { $out[$key] = empty($input[$key]) ? 0 : 1; }
+        return $out;
+    }
+    public static function register() {
+        register_setting('litewebp', self::OPTION, ['type'=>'array','sanitize_callback'=>[__CLASS__, 'sanitize'],'default'=>self::defaults()]);
+    }
+    public static function menu() {
+        add_options_page('LiteWebP', 'LiteWebP', 'manage_options', 'litewebp', [__CLASS__, 'page']);
+    }
+    public static function process($upload, $context = 'upload') {
+        // Exclude sideloads/imports and any unsuccessful upload.
+        if ($context !== 'upload' || !empty($upload['error']) || empty($upload['file']) || empty($upload['url'])) { return $upload; }
+        $source = $upload['file'];
+        if (!is_file($source) || is_link($source)) { return $upload; }
+        $mime = wp_get_image_mime($source);
+        $s = self::settings();
+        $allowed = ['image/jpeg'=>'jpeg','image/png'=>'png','image/webp'=>'resize_webp'];
+        if (!isset($allowed[$mime]) || empty($s[$allowed[$mime]])) { return $upload; }
+        // Animated PNG/WebP files must not be flattened. Inspect chunks without reading the entire file.
+        if ($mime !== 'image/jpeg' && self::possibly_animated($source, $mime)) { return $upload; }
+        $size = wp_getimagesize($source);
+        if (!$size || empty($size[0]) || empty($size[1])) { return $upload; }
+        $target = !empty($s['convert']) ? 'image/webp' : $mime;
+        $needs_resize = $size[0] > $s['width'] || $size[1] > $s['height'];
+        if (!$needs_resize && $target === $mime) { return $upload; }
+        $pixels = (float)$size[0] * $size[1];
+        $large = $pixels > 50000000;
+        if ($large && ($mime !== 'image/jpeg' || !class_exists('Imagick') || $pixels > self::LARGE_JPEG_MAX_PIXELS)) {
+            self::log('Skipped oversized image: ' . ($mime !== 'image/jpeg' ? 'format is not JPEG' : (!class_exists('Imagick') ? 'Imagick PHP extension unavailable' : '200 MP source limit exceeded')) . '.', $size);
+            return $upload;
+        }
+        $dir = dirname($source);
+        $tmp = null;
+        $destination = null;
+        $stage = 'prepare conversion';
+        $success = false;
+        try {
+            $ext = $target === 'image/webp' ? 'webp' : ($target === 'image/png' ? 'png' : 'jpg');
+            $tmp = $dir . '/.litewebp-' . wp_generate_uuid4() . '.' . $ext;
+            if ($large) {
+                $stage = 'reduced-resolution JPEG conversion';
+                self::large_jpeg($source, $tmp, $target, $s, $size);
+            } else {
+                $stage = 'open image editor';
+                $editor = wp_get_image_editor($source, ['mime_type'=>$mime,'methods'=>['save','resize']]);
+                if (is_wp_error($editor)) { return $upload; }
+                $stage = 'apply orientation';
+                // Apply camera orientation before calculating the final dimensions.
+                if (method_exists($editor, 'maybe_exif_rotate')) {
+                    $rotated = $editor->maybe_exif_rotate();
+                    if (is_wp_error($rotated)) { return $upload; }
+                }
+                $dimensions = $editor->get_size();
+                if ($dimensions['width'] > $s['width'] || $dimensions['height'] > $s['height']) {
+                    $stage = 'resize image';
+                    $result = $editor->resize($s['width'], $s['height'], false);
+                    if (is_wp_error($result)) { return $upload; }
+                }
+                $stage = 'set quality';
+                $quality = $editor->set_quality($s['quality']);
+                if (is_wp_error($quality)) { return $upload; }
+                $stage = 'save image';
+                $saved = $editor->save($tmp, $target);
+                unset($editor);
+                if (is_wp_error($saved) || empty($saved['path']) || $saved['path'] !== $tmp || !is_file($tmp)) { return $upload; }
+            }
+            $stage = 'validate output';
+            clearstatcache(true, $tmp);
+            $check = wp_getimagesize($tmp);
+            if (!$check || wp_get_image_mime($tmp) !== $target || !filesize($tmp) || $check[0] > $s['width'] || $check[1] > $s['height']) { return $upload; }
+            // Verify the saved file can actually be decoded by WordPress.
+            $verify = wp_get_image_editor($tmp);
+            if (is_wp_error($verify)) { return $upload; }
+            unset($verify);
+            $stage = 'replace original';
+            $mode = fileperms($source);
+            if ($mode !== false) { @chmod($tmp, $mode & 0777); }
+            if ($target === $mime) {
+                // Atomic replacement: on failure the source remains untouched.
+                if (!@rename($tmp, $source)) { return $upload; }
+                $tmp = null;
+                $success = true;
+                return $upload;
+            }
+            $name = pathinfo(wp_basename($source), PATHINFO_FILENAME) . '.' . $ext;
+            $name = wp_unique_filename($dir, $name);
+            $destination = $dir . '/' . $name;
+            // Exclusive creation avoids a concurrent upload overwriting a file.
+            $handle = @fopen($destination, 'x');
+            if (!$handle) { $destination = null; return $upload; }
+            fclose($handle);
+            if (!@rename($tmp, $destination)) { return $upload; }
+            $tmp = null;
+            // Construct the final upload result before deleting the original.
+            $url = substr($upload['url'], 0, strrpos($upload['url'], '/') + 1) . rawurlencode($name);
+            $result = array_merge($upload, ['file'=>$destination,'url'=>$url,'type'=>$target]);
+            if (!@unlink($source)) { return $upload; }
+            $destination = null;
+            $success = true;
+            return $result;
+        } catch (Throwable $e) {
+            $stage .= ' (' . get_class($e) . ')';
+            if ($large) { $stage .= ': ' . str_replace(["\r", "\n"], ' ', $e->getMessage()); }
+            return $upload;
+        } finally {
+            if (!$success) { self::log('Conversion skipped or failed: ' . $stage . '. Original retained.', $size); }
+            elseif ($large) { self::log('Oversized JPEG processed successfully.', $size); }
+            if ($tmp && is_file($tmp)) { @unlink($tmp); }
+            if ($destination && is_file($destination)) { @unlink($destination); }
+        }
+    }
+    private static function log($message, $size) {
+        error_log(sprintf('[LiteWebP] %s %d x %d px', $message, $size[0], $size[1]));
+    }
+    private static function large_jpeg($source, $tmp, $target, $s, $size) {
+        // The hint must be set before readImage(), not after full JPEG decoding.
+        // Use a square hint to accommodate EXIF rotations and asymmetric settings.
+        $bound = max($s['width'], $s['height']);
+        if ($bound > 4096) { throw new RuntimeException('Oversized JPEG output bound exceeds 4096 px'); }
+        $image = new Imagick();
+        $limits = [];
+        try {
+            if (!Imagick::queryFormats($target === 'image/webp' ? 'WEBP' : 'JPEG')) {
+                throw new RuntimeException('Output format unavailable');
+            }
+            // ImageMagick limits are process-wide; lower them temporarily and restore them.
+            foreach ([Imagick::RESOURCETYPE_MEMORY=>128*1024*1024,
+                      Imagick::RESOURCETYPE_MAP=>256*1024*1024,
+                      Imagick::RESOURCETYPE_DISK=>512*1024*1024] as $type=>$cap) {
+                $old = Imagick::getResourceLimit($type);
+                $limits[$type] = $old;
+                if (!Imagick::setResourceLimit($type, min($old, $cap))) {
+                    throw new RuntimeException('Unable to set resource limit');
+                }
+            }
+            if (!$image->setOption('jpeg:size', $bound . 'x' . $bound) || !$image->readImage($source)) {
+                throw new RuntimeException('Reduced JPEG decode failed');
+            }
+            $w = $image->getImageWidth();
+            $h = $image->getImageHeight();
+            if ($image->getNumberImages() !== 1 || !$w || !$h || (float)$w*$h > self::LARGE_JPEG_DECODE_MAX_PIXELS ||
+                (float)$w*$h >= (float)$size[0]*$size[1]) {
+                throw new RuntimeException('Reduced JPEG decode exceeded safeguard');
+            }
+            // Orient the reduced image before calculating the final fit.
+            $orientation = $image->getImageOrientation();
+            switch ($orientation) {
+                case Imagick::ORIENTATION_TOPRIGHT: $image->flopImage(); break;
+                case Imagick::ORIENTATION_BOTTOMRIGHT: $image->rotateImage('none', 180); break;
+                case Imagick::ORIENTATION_BOTTOMLEFT: $image->flipImage(); break;
+                case Imagick::ORIENTATION_LEFTTOP: $image->transposeImage(); break;
+                case Imagick::ORIENTATION_RIGHTTOP: $image->rotateImage('none', 90); break;
+                case Imagick::ORIENTATION_RIGHTBOTTOM: $image->transverseImage(); break;
+                case Imagick::ORIENTATION_LEFTBOTTOM: $image->rotateImage('none', -90); break;
+            }
+            $image->setImageOrientation(Imagick::ORIENTATION_TOPLEFT);
+            $image->setImagePage(0, 0, 0, 0);
+            $w = $image->getImageWidth();
+            $h = $image->getImageHeight();
+            // Do not upscale a decoder result if the hint returned too few pixels.
+            $sw = $size[0]; $sh = $size[1];
+            if (in_array($orientation, [5,6,7,8], true)) { $sw = $size[1]; $sh = $size[0]; }
+            $scale = min(1, $s['width']/$sw, $s['height']/$sh);
+            $out_w = max(1, (int)floor($sw*$scale));
+            $out_h = max(1, (int)floor($sh*$scale));
+            if ($w < $out_w || $h < $out_h) { throw new RuntimeException('Reduced decode too small for requested dimensions'); }
+            if ((float)$out_w*$out_h > self::LARGE_JPEG_OUTPUT_MAX_PIXELS) {
+                throw new RuntimeException('Output pixel limit exceeded');
+            }
+            if (($w !== $out_w || $h !== $out_h) && !$image->resizeImage($out_w, $out_h, Imagick::FILTER_LANCZOS, 1)) {
+                throw new RuntimeException('Resize failed');
+            }
+            // Convert CMYK JPEGs to RGB for WebP; preserve RGB ICC profiles where possible.
+            if ($image->getImageColorspace() === Imagick::COLORSPACE_CMYK) {
+                if (!$image->transformImageColorspace(Imagick::COLORSPACE_SRGB)) {
+                    throw new RuntimeException('Color conversion failed');
+                }
+                if ($image->getImageProfiles('icc', false)) { $image->removeImageProfile('icc'); }
+            }
+            // Remove stale EXIF orientation and camera metadata; retain color profile.
+            foreach (['exif', 'xmp', 'iptc'] as $profile) {
+                if ($image->getImageProfiles($profile, false)) { $image->removeImageProfile($profile); }
+            }
+            if (!$image->setImageFormat($target === 'image/webp' ? 'WEBP' : 'JPEG') ||
+                !$image->setImageCompressionQuality($s['quality']) || !$image->writeImage($tmp)) {
+                throw new RuntimeException('Image save failed');
+            }
+        } finally {
+            $image->clear();
+            foreach ($limits as $type=>$old) { Imagick::setResourceLimit($type, $old); }
+        }
+    }
+    private static function possibly_animated($file, $mime) {
+        $fp = @fopen($file, 'rb');
+        if (!$fp) { return true; }
+        try {
+            $length = filesize($file);
+            $offset = $mime === 'image/png' ? 8 : 12;
+            while ($offset + 8 <= $length) {
+                if (fseek($fp, $offset) !== 0) { return true; }
+                $head = fread($fp, 8);
+                if (strlen($head) !== 8) { return true; }
+                if ($mime === 'image/png') {
+                    $n = unpack('N', substr($head, 0, 4))[1];
+                    $type = substr($head, 4, 4);
+                    if ($type === 'acTL') { return true; }
+                    if ($type === 'IDAT' || $type === 'IEND') { return false; }
+                    $offset += 12 + $n;
+                } else {
+                    $type = substr($head, 0, 4);
+                    $n = unpack('V', substr($head, 4, 4))[1];
+                    if ($type === 'ANIM' || $type === 'ANMF') { return true; }
+                    if ($type === 'VP8X') {
+                        $flag = fread($fp, 1);
+                        if (strlen($flag) !== 1 || (ord($flag) & 2)) { return true; }
+                    }
+                    if ($type === 'VP8 ' || $type === 'VP8L') { return false; }
+                    $offset += 8 + $n + ($n % 2);
+                }
+            }
+            return true;
+        } finally { fclose($fp); }
+    }
+    public static function engine_notice() {
+        if (!current_user_can('manage_options')) { return; }
+        require_once ABSPATH . WPINC . '/class-wp-image-editor.php';
+        require_once ABSPATH . WPINC . '/class-wp-image-editor-imagick.php';
+        require_once ABSPATH . WPINC . '/class-wp-image-editor-gd.php';
+        $imagick = WP_Image_Editor_Imagick::test() && WP_Image_Editor_Imagick::supports_mime_type('image/webp');
+        $gd = WP_Image_Editor_GD::test() && WP_Image_Editor_GD::supports_mime_type('image/webp');
+        if ($imagick && $gd) { return; }
+        $severity = 'warning';
+        if (!$imagick && !$gd) {
+            $severity = 'error';
+            $message = 'Neither Imagick nor GD has usable WebP support. WebP conversion is unavailable through the standard image editors. Enable a PHP image extension with WebP support.';
+        } elseif (!$imagick) {
+            $message = 'Imagick with WebP support is unavailable. GD can handle standard image uploads, but oversized JPEGs above 50 megapixels cannot be converted to WebP using the reduced-resolution Imagick method.';
+        } else {
+            $message = 'GD with WebP support is unavailable. Imagick can still process images, but the GD fallback is unavailable.';
+        }
+        printf('<div class="notice notice-%s"><p><strong>LiteWebP:</strong> %s <a href="%s">System information</a></p></div>', esc_attr($severity), esc_html($message), esc_url(admin_url('options-general.php?page=litewebp')));
+    }
+    public static function page() {
+        if (!current_user_can('manage_options')) { return; }
+        $s = self::settings();
+        require_once ABSPATH . WPINC . '/class-wp-image-editor.php';
+        require_once ABSPATH . WPINC . '/class-wp-image-editor-imagick.php';
+        require_once ABSPATH . WPINC . '/class-wp-image-editor-gd.php';
+        $imagick = WP_Image_Editor_Imagick::test() && WP_Image_Editor_Imagick::supports_mime_type('image/webp');
+        $gd = WP_Image_Editor_GD::test() && WP_Image_Editor_GD::supports_mime_type('image/webp');
+        ?>
+        <div class="wrap"><h1>LiteWebP</h1>
+        <p>Resize and convert new image uploads before WordPress creates thumbnails. Existing media is never modified.</p>
+        <form action="options.php" method="post">
+        <?php settings_fields('litewebp'); ?>
+        <h2>Image settings</h2><table class="form-table" role="presentation">
+        <?php foreach (['width'=>'Maximum width','height'=>'Maximum height','quality'=>'WebP / JPEG quality'] as $key=>$label): ?>
+        <tr><th scope="row"><label for="lw-<?php echo esc_attr($key); ?>"><?php echo esc_html($label); ?></label></th><td><input class="small-text" type="number" id="lw-<?php echo esc_attr($key); ?>" name="litewebs_settings[<?php echo esc_attr($key); ?>]" value="<?php echo esc_attr($s[$key]); ?>" min="<?php echo $key==='quality'?1:320; ?>" max="<?php echo $key==='quality'?100:8192; ?>" required> <?php echo $key==='quality'?'%':'px'; ?></td></tr>
+        <?php endforeach; ?>
+        <?php foreach (['convert'=>'Convert selected formats to WebP','jpeg'=>'Process JPEG uploads','png'=>'Process PNG uploads','resize_webp'=>'Resize oversized WebP uploads'] as $key=>$label): ?>
+        <tr><th scope="row"><?php echo esc_html($label); ?></th><td><label><input type="checkbox" name="litewebs_settings[<?php echo esc_attr($key); ?>]" value="1" <?php checked($s[$key],1); ?>> Enabled</label></td></tr>
+        <?php endforeach; ?>
+        </table><p>Successful conversions replace the uploaded original. Failed conversions keep the original. Animated images, GIF, SVG, PDFs and sideloaded files are skipped. Images above 50 megapixels are skipped except eligible JPEGs, which use reduced-resolution Imagick decoding (up to 200 MP source, 4096 px configured maximum). If processing fails, WordPress handles the original. Conversion diagnostics are written to the PHP error log.</p>
+        <?php submit_button(); ?></form>
+        <hr><h2>System information</h2><table class="widefat striped" style="max-width:650px"><tbody>
+        <tr><td>PHP version</td><td><?php echo esc_html(PHP_VERSION); ?></td></tr>
+        <tr><td>Imagick PHP extension</td><td><?php echo class_exists('Imagick')?'Available':'Unavailable'; ?></td></tr>
+        <tr><td>Imagick WebP support</td><td><?php echo $imagick?'Available':'Unavailable'; ?></td></tr>
+        <tr><td>GD WebP support</td><td><?php echo $gd?'Available':'Unavailable'; ?></td></tr>
+        <tr><td>WordPress WebP support</td><td><?php echo wp_image_editor_supports(['mime_type'=>'image/webp'])?'Available':'Unavailable'; ?></td></tr>
+        <tr><td>PHP memory limit</td><td><?php echo esc_html(ini_get('memory_limit')); ?></td></tr>
+        </tbody></table><p>LiteWebP 0.1.3</p></div>
+        <?php
+    }
+}
+LiteWebP::init();
