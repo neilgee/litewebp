@@ -2,7 +2,8 @@
 /**
  * Plugin Name: LiteWebP
  * Description: Resize and convert new image uploads to WebP before WordPress generates thumbnails. Existing media is untouched.
- * Version: 0.1.4
+ * Version: 0.1.5
+ * Update URI: https://updates.wpbeaches.com/litewebp
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * License: GPL-2.0-or-later
@@ -403,8 +404,108 @@ final class LiteWebP {
         <tr><td>GD WebP support</td><td><?php echo $gd?'Available':'Unavailable'; ?></td></tr>
         <tr><td>WordPress WebP support</td><td><?php echo wp_image_editor_supports(['mime_type'=>'image/webp'])?'Available':'Unavailable'; ?></td></tr>
         <tr><td>PHP memory limit</td><td><?php echo esc_html(ini_get('memory_limit')); ?></td></tr>
-        </tbody></table><p>LiteWebP 0.1.4</p></div>
+        </tbody></table><p>LiteWebP 0.1.5</p></div>
         <?php
     }
 }
 LiteWebP::init();
+
+/**
+ * Native WordPress update integration for the official public GitHub repository.
+ * No credentials, background auto-installation or site data sent.
+ */
+final class LiteWebP_Updates {
+    const VERSION = '0.1.5';
+    const SLUG = 'litewebp';
+    const REPO = 'https://github.com/neilgee/litewebp';
+    const CACHE = 'litewebp_github_release_v1';
+
+    public static function init() {
+        add_filter('update_plugins_updates.wpbeaches.com', array(__CLASS__, 'check'), 10, 4);
+        add_filter('plugins_api', array(__CLASS__, 'details'), 10, 3);
+    }
+
+    public static function check($update, $plugin_data, $plugin_file, $locales) {
+        if ($plugin_file !== plugin_basename(__FILE__)) { return $update; }
+        $installed = isset($plugin_data['Version']) ? (string) $plugin_data['Version'] : self::VERSION;
+        $release = self::release();
+        if (!$release || !version_compare($release['version'], $installed, '>')) { return false; }
+        return array(
+            'id' => self::REPO,
+            'slug' => self::SLUG,
+            'version' => $release['version'],
+            'url' => self::REPO . '/releases/tag/v' . $release['version'],
+            'package' => $release['package'],
+            'requires' => '6.2',
+            'requires_php' => '7.4',
+        );
+    }
+
+
+    public static function details($result, $action, $args) {
+        if ('plugin_information' !== $action || !is_object($args) || ($args->slug ?? '') !== self::SLUG) {
+            return $result;
+        }
+        $release = self::release();
+        $version = $release ? $release['version'] : self::VERSION;
+        $url = self::REPO . '/releases/tag/v' . $version;
+        $notes = $release && isset($release['notes']) ? $release['notes'] : '';
+        $changelog = $notes !== '' ? '<p>' . nl2br(esc_html($notes)) . '</p>' : '';
+        $changelog .= '<p><a href="' . esc_url($url) . '" target="_blank" rel="noopener noreferrer">View release on GitHub</a></p>';
+        return (object) array(
+            'name' => 'LiteWebP',
+            'slug' => self::SLUG,
+            'version' => $version,
+            'author' => '<a href="https://wpbeaches.com">Neil Gowran</a>',
+            'homepage' => self::REPO,
+            'requires' => '6.2',
+            'requires_php' => '7.4',
+            'download_link' => $release ? $release['package'] : '',
+            'sections' => array(
+                'description' => 'Resize and convert new image uploads to WebP before WordPress generates thumbnails.',
+                'changelog' => $changelog,
+            ),
+        );
+    }
+
+    private static function release() {
+        $cached = get_site_transient(self::CACHE);
+        if (is_array($cached)) { return $cached ?: false; }
+
+        $response = wp_safe_remote_get('https://api.github.com/repos/neilgee/litewebp/releases/latest', array(
+            'timeout' => 5,
+            'redirection' => 0,
+            'sslverify' => true,
+            'limit_response_size' => 262144,
+            'user-agent' => 'litewebp/' . self::VERSION,
+            'headers' => array('Accept' => 'application/vnd.github+json'),
+        ));
+        // Cache failures briefly, not for the full successful-check interval.
+        if (is_wp_error($response) || 200 !== wp_remote_retrieve_response_code($response)) {
+            set_site_transient(self::CACHE, array(), 30 * MINUTE_IN_SECONDS);
+            return false;
+        }
+        $data = json_decode(wp_remote_retrieve_body($response), true);
+        if (!is_array($data) || !empty($data['draft']) || !empty($data['prerelease']) ||
+            !isset($data['tag_name']) || !is_string($data['tag_name']) ||
+            !preg_match('/^v([0-9]+\.[0-9]+\.[0-9]+)$/D', $data['tag_name'], $matches) ||
+            empty($data['assets']) || !is_array($data['assets'])) {
+            set_site_transient(self::CACHE, array(), 30 * MINUTE_IN_SECONDS);
+            return false;
+        }
+        $package = self::REPO . '/releases/download/' . $data['tag_name'] . '/' . self::SLUG . '.zip';
+        foreach ($data['assets'] as $asset) {
+            if (is_array($asset) && ($asset['name'] ?? '') === self::SLUG . '.zip' &&
+                ($asset['state'] ?? '') === 'uploaded' &&
+                ($asset['browser_download_url'] ?? '') === $package) {
+                $notes = isset($data['body']) && is_string($data['body']) ? substr($data['body'], 0, 16000) : '';
+                $result = array('version' => $matches[1], 'package' => $package, 'notes' => $notes);
+                set_site_transient(self::CACHE, $result, 12 * HOUR_IN_SECONDS);
+                return $result;
+            }
+        }
+        set_site_transient(self::CACHE, array(), 30 * MINUTE_IN_SECONDS);
+        return false;
+    }
+}
+LiteWebP_Updates::init();
