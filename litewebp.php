@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LiteWebP
  * Description: Resize and convert new image uploads to WebP before WordPress generates thumbnails. Existing media is untouched.
- * Version: 0.1.3
+ * Version: 0.1.4
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * License: GPL-2.0-or-later
@@ -11,6 +11,8 @@
 if (!defined('ABSPATH')) { exit; }
 
 final class LiteWebP {
+    const MAX_SOURCE_BYTES = 134217728; // 128 MiB.
+    const MAX_IMAGE_CHUNKS = 4096;
     const LARGE_JPEG_MAX_PIXELS = 200000000;
     const LARGE_JPEG_DECODE_MAX_PIXELS = 32000000;
     const LARGE_JPEG_OUTPUT_MAX_PIXELS = 16000000;
@@ -49,11 +51,79 @@ final class LiteWebP {
     public static function menu() {
         add_options_page('LiteWebP', 'LiteWebP', 'manage_options', 'litewebp', [__CLASS__, 'page']);
     }
+    /** Resolve the configured upload root and restrict all files to their original directory. */
+    private static function upload_directory($source) {
+        if (!is_string($source) || $source === '' || strpos($source, "\0") !== false || is_link($source)) { return false; }
+        $uploads = wp_get_upload_dir();
+        if (!empty($uploads['error']) || empty($uploads['basedir'])) { return false; }
+        $base = realpath($uploads['basedir']);
+        $dir = realpath(dirname($source));
+        if ($base === false || $dir === false) { return false; }
+        $base = rtrim(wp_normalize_path($base), '/');
+        $dir_path = wp_normalize_path($dir);
+        if ($base === '' || ($dir_path !== $base && strpos($dir_path, $base . '/') !== 0)) { return false; }
+        return $dir;
+    }
+    /** A regular file at the expected path, not a symbolic link or hard-linked file. */
+    private static function identity($file, $dir) {
+        clearstatcache(true);
+        if (is_link($file) || realpath(dirname($file)) !== $dir) { return false; }
+        $resolved = realpath($file);
+        if ($resolved === false || wp_normalize_path($resolved) !== wp_normalize_path($dir . DIRECTORY_SEPARATOR . basename($file))) { return false; }
+        $st = @lstat($file);
+        if (!$st || ($st['mode'] & 0170000) !== 0100000 || $st['nlink'] !== 1) { return false; }
+        return ['dev'=>$st['dev'], 'ino'=>$st['ino']];
+    }
+    private static function same_file($file, $dir, $id) {
+        return is_array($id) && self::identity($file, $dir) === $id;
+    }
+    /** Reserve the exact path exclusively; never clean up an unowned file. */
+    private static function reserve($path, $dir) {
+        clearstatcache(true);
+        if (realpath(dirname($path)) !== $dir) { return false; }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Exclusive local file creation is required.
+        $handle = @fopen($path, 'xb');
+        if (!$handle) { return false; }
+        $st = fstat($handle);
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the reserved local stream.
+        fclose($handle);
+        $id = $st ? ['dev'=>$st['dev'], 'ino'=>$st['ino']] : false;
+        return self::same_file($path, $dir, $id) ? $id : false;
+    }
+    private static function remove_owned($path, $dir, $id) {
+        if (!self::same_file($path, $dir, $id)) { return false; }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Exact validated file; no path-changing deletion filter.
+        return @unlink($path);
+    }
+    /** Conservative allowance for a possible GD fallback; not a decoder sandbox. */
+    private static function memory_ok($pixels, $settings) {
+        $out = min($pixels, (float)$settings['width'] * $settings['height']);
+        $estimate = 8 * ($pixels + $out) + 32 * 1024 * 1024;
+        $limit = wp_convert_hr_to_bytes(ini_get('memory_limit'));
+        $budget = $limit > 0 ? min($limit, 512 * 1024 * 1024) : 512 * 1024 * 1024;
+        return memory_get_usage(true) + $estimate <= $budget;
+    }
+    private static function cap_imagick(&$limits) {
+        if (!class_exists('Imagick')) { return; }
+        foreach ([Imagick::RESOURCETYPE_MEMORY=>128*1024*1024,
+                  Imagick::RESOURCETYPE_MAP=>256*1024*1024,
+                  Imagick::RESOURCETYPE_DISK=>512*1024*1024] as $type=>$cap) {
+            $old = Imagick::getResourceLimit($type);
+            $limits[$type] = $old;
+            if (!Imagick::setResourceLimit($type, min($old, $cap))) {
+                throw new RuntimeException('Unable to set image resource limit');
+            }
+        }
+    }
     public static function process($upload, $context = 'upload') {
         // Exclude sideloads/imports and any unsuccessful upload.
         if ($context !== 'upload' || !empty($upload['error']) || empty($upload['file']) || empty($upload['url'])) { return $upload; }
         $source = $upload['file'];
-        if (!is_file($source) || is_link($source)) { return $upload; }
+        $dir_real = self::upload_directory($source);
+        if ($dir_real === false) { return $upload; }
+        $source_id = self::identity($source, $dir_real);
+        $source_size = $source_id ? @filesize($source) : false;
+        if (!$source_id || !$source_size || $source_size > self::MAX_SOURCE_BYTES) { return $upload; }
         $mime = wp_get_image_mime($source);
         $s = self::settings();
         $allowed = ['image/jpeg'=>'jpeg','image/png'=>'png','image/webp'=>'resize_webp'];
@@ -71,14 +141,27 @@ final class LiteWebP {
             self::log('Skipped oversized image: ' . ($mime !== 'image/jpeg' ? 'format is not JPEG' : (!class_exists('Imagick') ? 'Imagick PHP extension unavailable' : '200 MP source limit exceeded')) . '.', $size);
             return $upload;
         }
+        if (!$large && !self::memory_ok($pixels, $s)) {
+            self::log('Skipped image: conservative decoder memory budget exceeded.', $size);
+            return $upload;
+        }
         $dir = dirname($source);
         $tmp = null;
+        $tmp_id = false;
         $destination = null;
+        $destination_id = false;
+        $limits = [];
         $stage = 'prepare conversion';
         $success = false;
         try {
             $ext = $target === 'image/webp' ? 'webp' : ($target === 'image/png' ? 'png' : 'jpg');
-            $tmp = $dir . '/.litewebp-' . wp_generate_uuid4() . '.' . $ext;
+            $candidate = $dir . '/.litewebp-' . wp_generate_uuid4() . '.' . $ext;
+            $tmp_id = self::reserve($candidate, $dir_real);
+            if (!$tmp_id) { return $upload; }
+            $tmp = $candidate;
+            $stage = 'set image resource safeguards';
+            self::cap_imagick($limits);
+            if (!self::same_file($source, $dir_real, $source_id)) { return $upload; }
             if ($large) {
                 $stage = 'reduced-resolution JPEG conversion';
                 self::large_jpeg($source, $tmp, $target, $s, $size);
@@ -107,7 +190,7 @@ final class LiteWebP {
                 if (is_wp_error($saved) || empty($saved['path']) || $saved['path'] !== $tmp || !is_file($tmp)) { return $upload; }
             }
             $stage = 'validate output';
-            clearstatcache(true, $tmp);
+            if (!self::same_file($tmp, $dir_real, $tmp_id)) { return $upload; }
             $check = wp_getimagesize($tmp);
             if (!$check || wp_get_image_mime($tmp) !== $target || !filesize($tmp) || $check[0] > $s['width'] || $check[1] > $s['height']) { return $upload; }
             // Verify the saved file can actually be decoded by WordPress.
@@ -115,10 +198,15 @@ final class LiteWebP {
             if (is_wp_error($verify)) { return $upload; }
             unset($verify);
             $stage = 'replace original';
+            if (!self::same_file($source, $dir_real, $source_id) || !self::same_file($tmp, $dir_real, $tmp_id)) { return $upload; }
             $mode = fileperms($source);
-            if ($mode !== false) { @chmod($tmp, $mode & 0777); }
+            if ($mode !== false) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Preserve read/write bits on the owned output only.
+                @chmod($tmp, $mode & 0666);
+            }
             if ($target === $mime) {
                 // Atomic replacement: on failure the source remains untouched.
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Same-directory atomic replacement of validated files.
                 if (!@rename($tmp, $source)) { return $upload; }
                 $tmp = null;
                 $success = true;
@@ -126,32 +214,41 @@ final class LiteWebP {
             }
             $name = pathinfo(wp_basename($source), PATHINFO_FILENAME) . '.' . $ext;
             $name = wp_unique_filename($dir, $name);
-            $destination = $dir . '/' . $name;
-            // Exclusive creation avoids a concurrent upload overwriting a file.
-            $handle = @fopen($destination, 'x');
-            if (!$handle) { $destination = null; return $upload; }
-            fclose($handle);
+            if ($name !== wp_basename($name) || strpos($name, '\\') !== false) { return $upload; }
+            $candidate = $dir . '/' . $name;
+            $destination_id = self::reserve($candidate, $dir_real);
+            if (!$destination_id) { return $upload; }
+            $destination = $candidate;
+            if (!self::same_file($destination, $dir_real, $destination_id) || !self::same_file($tmp, $dir_real, $tmp_id)) { return $upload; }
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Replace our exclusive destination reservation atomically.
             if (!@rename($tmp, $destination)) { return $upload; }
+            $destination_id = $tmp_id;
             $tmp = null;
+            if (!self::same_file($destination, $dir_real, $destination_id)) { return $upload; }
             // Construct the final upload result before deleting the original.
             $url = substr($upload['url'], 0, strrpos($upload['url'], '/') + 1) . rawurlencode($name);
             $result = array_merge($upload, ['file'=>$destination,'url'=>$url,'type'=>$target]);
-            if (!@unlink($source)) { return $upload; }
+            if (!self::remove_owned($source, $dir_real, $source_id)) { return $upload; }
             $destination = null;
             $success = true;
             return $result;
         } catch (Throwable $e) {
             $stage .= ' (' . get_class($e) . ')';
-            if ($large) { $stage .= ': ' . str_replace(["\r", "\n"], ' ', $e->getMessage()); }
             return $upload;
         } finally {
             if (!$success) { self::log('Conversion skipped or failed: ' . $stage . '. Original retained.', $size); }
             elseif ($large) { self::log('Oversized JPEG processed successfully.', $size); }
-            if ($tmp && is_file($tmp)) { @unlink($tmp); }
-            if ($destination && is_file($destination)) { @unlink($destination); }
+            if ($tmp) { self::remove_owned($tmp, $dir_real, $tmp_id); }
+            if ($destination) { self::remove_owned($destination, $dir_real, $destination_id); }
+            foreach ($limits as $type=>$old) {
+                try { Imagick::setResourceLimit($type, $old); }
+                catch (Throwable $e) { self::log('Unable to restore image resource limit.', $size); }
+            }
         }
     }
     private static function log($message, $size) {
+        if (!defined('WP_DEBUG') || !WP_DEBUG) { return; }
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Opt-in debugging, without filenames or raw exceptions.
         error_log(sprintf('[LiteWebP] %s %d x %d px', $message, $size[0], $size[1]));
     }
     private static function large_jpeg($source, $tmp, $target, $s, $size) {
@@ -160,20 +257,9 @@ final class LiteWebP {
         $bound = max($s['width'], $s['height']);
         if ($bound > 4096) { throw new RuntimeException('Oversized JPEG output bound exceeds 4096 px'); }
         $image = new Imagick();
-        $limits = [];
         try {
             if (!Imagick::queryFormats($target === 'image/webp' ? 'WEBP' : 'JPEG')) {
                 throw new RuntimeException('Output format unavailable');
-            }
-            // ImageMagick limits are process-wide; lower them temporarily and restore them.
-            foreach ([Imagick::RESOURCETYPE_MEMORY=>128*1024*1024,
-                      Imagick::RESOURCETYPE_MAP=>256*1024*1024,
-                      Imagick::RESOURCETYPE_DISK=>512*1024*1024] as $type=>$cap) {
-                $old = Imagick::getResourceLimit($type);
-                $limits[$type] = $old;
-                if (!Imagick::setResourceLimit($type, min($old, $cap))) {
-                    throw new RuntimeException('Unable to set resource limit');
-                }
             }
             if (!$image->setOption('jpeg:size', $bound . 'x' . $bound) || !$image->readImage($source)) {
                 throw new RuntimeException('Reduced JPEG decode failed');
@@ -229,17 +315,19 @@ final class LiteWebP {
             }
         } finally {
             $image->clear();
-            foreach ($limits as $type=>$old) { Imagick::setResourceLimit($type, $old); }
         }
     }
     private static function possibly_animated($file, $mime) {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Read bounded binary chunks, not the entire image.
         $fp = @fopen($file, 'rb');
         if (!$fp) { return true; }
         try {
             $length = filesize($file);
             $offset = $mime === 'image/png' ? 8 : 12;
-            while ($offset + 8 <= $length) {
+            $chunks = 0;
+            while ($offset + 8 <= $length && $chunks++ < self::MAX_IMAGE_CHUNKS) {
                 if (fseek($fp, $offset) !== 0) { return true; }
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Bounded binary header read.
                 $head = fread($fp, 8);
                 if (strlen($head) !== 8) { return true; }
                 if ($mime === 'image/png') {
@@ -253,6 +341,7 @@ final class LiteWebP {
                     $n = unpack('V', substr($head, 4, 4))[1];
                     if ($type === 'ANIM' || $type === 'ANMF') { return true; }
                     if ($type === 'VP8X') {
+                        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Read a single flag byte.
                         $flag = fread($fp, 1);
                         if (strlen($flag) !== 1 || (ord($flag) & 2)) { return true; }
                     }
@@ -261,7 +350,10 @@ final class LiteWebP {
                 }
             }
             return true;
-        } finally { fclose($fp); }
+        } finally {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the binary stream.
+            fclose($fp);
+        }
     }
     public static function engine_notice() {
         if (!current_user_can('manage_options')) { return; }
@@ -302,7 +394,7 @@ final class LiteWebP {
         <?php foreach (['convert'=>'Convert selected formats to WebP','jpeg'=>'Process JPEG uploads','png'=>'Process PNG uploads','resize_webp'=>'Resize oversized WebP uploads'] as $key=>$label): ?>
         <tr><th scope="row"><?php echo esc_html($label); ?></th><td><label><input type="checkbox" name="litewebs_settings[<?php echo esc_attr($key); ?>]" value="1" <?php checked($s[$key],1); ?>> Enabled</label></td></tr>
         <?php endforeach; ?>
-        </table><p>Successful conversions replace the uploaded original. Failed conversions keep the original. Animated images, GIF, SVG, PDFs and sideloaded files are skipped. Images above 50 megapixels are skipped except eligible JPEGs, which use reduced-resolution Imagick decoding (up to 200 MP source, 4096 px configured maximum). If processing fails, WordPress handles the original. Conversion diagnostics are written to the PHP error log.</p>
+        </table><p>Successful conversions replace the uploaded original. Failed conversions keep the original. Animated images, GIF, SVG, PDFs and sideloaded files are skipped. Images above 50 megapixels are skipped except eligible JPEGs, which use reduced-resolution Imagick decoding (up to 200 MP source, 4096 px configured maximum). If processing fails, WordPress handles the original. Files over 128 MiB, images exceeding the decoder memory budget and unsafe file paths are skipped. Conversion diagnostics are written to the PHP error log when WP_DEBUG is enabled.</p>
         <?php submit_button(); ?></form>
         <hr><h2>System information</h2><table class="widefat striped" style="max-width:650px"><tbody>
         <tr><td>PHP version</td><td><?php echo esc_html(PHP_VERSION); ?></td></tr>
@@ -311,7 +403,7 @@ final class LiteWebP {
         <tr><td>GD WebP support</td><td><?php echo $gd?'Available':'Unavailable'; ?></td></tr>
         <tr><td>WordPress WebP support</td><td><?php echo wp_image_editor_supports(['mime_type'=>'image/webp'])?'Available':'Unavailable'; ?></td></tr>
         <tr><td>PHP memory limit</td><td><?php echo esc_html(ini_get('memory_limit')); ?></td></tr>
-        </tbody></table><p>LiteWebP 0.1.3</p></div>
+        </tbody></table><p>LiteWebP 0.1.4</p></div>
         <?php
     }
 }

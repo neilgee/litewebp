@@ -28,7 +28,7 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/package/litewebp"
-          cp litewebp.php README.md "$RUNNER_TEMP/package/litewebp/"
+          cp litewebp.php readme.txt README.md "$RUNNER_TEMP/package/litewebp/"
           cd "$RUNNER_TEMP/package"
           zip -r "$RUNNER_TEMP/litewebp.zip" litewebp
           unzip -t "$RUNNER_TEMP/litewebp.zip"
