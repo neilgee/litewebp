@@ -422,6 +422,7 @@ final class LiteWebP_Updates {
 
     public static function init() {
         add_filter('update_plugins_updates.wpbeaches.com', array(__CLASS__, 'check'), 10, 4);
+        add_filter('plugins_api', array(__CLASS__, 'details'), 10, 3);
     }
 
     public static function check($update, $plugin_data, $plugin_file, $locales) {
@@ -437,6 +438,33 @@ final class LiteWebP_Updates {
             'package' => $release['package'],
             'requires' => '6.2',
             'requires_php' => '7.4',
+        );
+    }
+
+
+    public static function details($result, $action, $args) {
+        if ('plugin_information' !== $action || !is_object($args) || ($args->slug ?? '') !== self::SLUG) {
+            return $result;
+        }
+        $release = self::release();
+        $version = $release ? $release['version'] : self::VERSION;
+        $url = self::REPO . '/releases/tag/v' . $version;
+        $notes = $release && isset($release['notes']) ? $release['notes'] : '';
+        $changelog = $notes !== '' ? '<p>' . nl2br(esc_html($notes)) . '</p>' : '';
+        $changelog .= '<p><a href="' . esc_url($url) . '" target="_blank" rel="noopener noreferrer">View release on GitHub</a></p>';
+        return (object) array(
+            'name' => 'LiteWebP',
+            'slug' => self::SLUG,
+            'version' => $version,
+            'author' => '<a href="https://wpbeaches.com">Neil Gowran</a>',
+            'homepage' => self::REPO,
+            'requires' => '6.2',
+            'requires_php' => '7.4',
+            'download_link' => $release ? $release['package'] : '',
+            'sections' => array(
+                'description' => 'Resize and convert new image uploads to WebP before WordPress generates thumbnails.',
+                'changelog' => $changelog,
+            ),
         );
     }
 
@@ -470,7 +498,8 @@ final class LiteWebP_Updates {
             if (is_array($asset) && ($asset['name'] ?? '') === self::SLUG . '.zip' &&
                 ($asset['state'] ?? '') === 'uploaded' &&
                 ($asset['browser_download_url'] ?? '') === $package) {
-                $result = array('version' => $matches[1], 'package' => $package);
+                $notes = isset($data['body']) && is_string($data['body']) ? substr($data['body'], 0, 16000) : '';
+                $result = array('version' => $matches[1], 'package' => $package, 'notes' => $notes);
                 set_site_transient(self::CACHE, $result, 12 * HOUR_IN_SECONDS);
                 return $result;
             }
