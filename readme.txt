@@ -2,7 +2,7 @@
 Tags: webp, images, upload, resizing, performance
 Requires at least: 6.2
 Requires PHP: 7.4
-Stable tag: 0.1.5
+Stable tag: 0.1.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -19,6 +19,9 @@ Requires WordPress with an image editor that supports the requested output forma
 3. Configure maximum dimensions, quality and allowed formats.
 
 == Changelog ==
+= 0.1.6 =
+* Maintenance release to verify native WordPress upgrade installation. No changes to core plugin functionality.
+
 = 0.1.5 =
 * Add native WordPress update checks for official GitHub releases, cached for 12 hours.
 * Validate stable release tags and exact version-specific ZIP URLs; cache failed requests briefly.
