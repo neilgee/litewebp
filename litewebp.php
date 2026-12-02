@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LiteWebP
  * Description: Resize and convert new image uploads to WebP before WordPress generates thumbnails. Existing media is untouched.
- * Version: 0.1.5
+ * Version: 0.1.6
  * Update URI: https://updates.wpbeaches.com/litewebp
  * Requires at least: 6.2
  * Requires PHP: 7.4
@@ -404,7 +404,7 @@ final class LiteWebP {
         <tr><td>GD WebP support</td><td><?php echo $gd?'Available':'Unavailable'; ?></td></tr>
         <tr><td>WordPress WebP support</td><td><?php echo wp_image_editor_supports(['mime_type'=>'image/webp'])?'Available':'Unavailable'; ?></td></tr>
         <tr><td>PHP memory limit</td><td><?php echo esc_html(ini_get('memory_limit')); ?></td></tr>
-        </tbody></table><p>LiteWebP 0.1.5</p></div>
+        </tbody></table><p>LiteWebP 0.1.6</p></div>
         <?php
     }
 }
@@ -415,7 +415,7 @@ LiteWebP::init();
  * No credentials, background auto-installation or site data sent.
  */
 final class LiteWebP_Updates {
-    const VERSION = '0.1.5';
+    const VERSION = '0.1.6';
     const SLUG = 'litewebp';
     const REPO = 'https://github.com/neilgee/litewebp';
     const CACHE = 'litewebp_github_release_v1';
