@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LiteWebP
  * Description: Resize and convert new image uploads to WebP before WordPress generates thumbnails. Existing media is untouched.
- * Version: 0.1.6
+ * Version: 0.1.7
  * Update URI: https://updates.wpbeaches.com/litewebp
  * Requires at least: 6.2
  * Requires PHP: 7.4
@@ -19,6 +19,7 @@ final class LiteWebP {
     const LARGE_JPEG_OUTPUT_MAX_PIXELS = 16000000;
     // Retain the original option key to preserve settings during the rename.
     const OPTION = 'litewebs_settings';
+    const DISMISS_WARNING = 'litewebp_dismiss_engine_warning';
     public static function defaults() {
         return ['width'=>2560, 'height'=>2560, 'quality'=>82, 'jpeg'=>1, 'png'=>1, 'resize_webp'=>1, 'convert'=>1];
     }
@@ -30,6 +31,7 @@ final class LiteWebP {
         add_action('admin_menu', [__CLASS__, 'menu']);
         add_action('admin_init', [__CLASS__, 'register']);
         add_action('admin_notices', [__CLASS__, 'engine_notice']);
+        add_action('admin_post_' . self::DISMISS_WARNING, [__CLASS__, 'dismiss_engine_warning']);
         add_filter('plugin_action_links_' . plugin_basename(__FILE__), [__CLASS__, 'links']);
     }
     public static function links($links) {
@@ -356,6 +358,19 @@ final class LiteWebP {
             fclose($fp);
         }
     }
+    public static function dismiss_engine_warning() {
+        if (!current_user_can('manage_options')) {
+            wp_die(esc_html__('You do not have permission to dismiss this notice.', 'litewebp'), '', ['response' => 403]);
+        }
+
+        check_admin_referer(self::DISMISS_WARNING);
+        update_user_option(get_current_user_id(), self::DISMISS_WARNING, 1);
+
+        $settings_url = admin_url('options-general.php?page=litewebp');
+        wp_safe_redirect(wp_get_referer() ?: $settings_url);
+        exit;
+    }
+
     public static function engine_notice() {
         if (!current_user_can('manage_options')) { return; }
         require_once ABSPATH . WPINC . '/class-wp-image-editor.php';
@@ -373,7 +388,24 @@ final class LiteWebP {
         } else {
             $message = 'GD with WebP support is unavailable. Imagick can still process images, but the GD fallback is unavailable.';
         }
-        printf('<div class="notice notice-%s"><p><strong>LiteWebP:</strong> %s <a href="%s">System information</a></p></div>', esc_attr($severity), esc_html($message), esc_url(admin_url('options-general.php?page=litewebp')));
+        $dismiss_link = '';
+        if ($severity === 'warning') {
+            if (get_user_option(self::DISMISS_WARNING)) { return; }
+
+            $dismiss_url = wp_nonce_url(
+                add_query_arg('action', self::DISMISS_WARNING, admin_url('admin-post.php')),
+                self::DISMISS_WARNING
+            );
+            $dismiss_link = ' <a href="' . esc_url($dismiss_url) . '">' . esc_html__('Dismiss this warning', 'litewebp') . '</a>';
+        }
+
+        printf(
+            '<div class="notice notice-%s"><p><strong>LiteWebP:</strong> %s <a href="%s">System information</a>%s</p></div>',
+            esc_attr($severity),
+            esc_html($message),
+            esc_url(admin_url('options-general.php?page=litewebp')),
+            $dismiss_link
+        );
     }
     public static function page() {
         if (!current_user_can('manage_options')) { return; }
@@ -415,7 +447,7 @@ LiteWebP::init();
  * No credentials, background auto-installation or site data sent.
  */
 final class LiteWebP_Updates {
-    const VERSION = '0.1.6';
+    const VERSION = '0.1.7';
     const SLUG = 'litewebp';
     const REPO = 'https://github.com/neilgee/litewebp';
     const CACHE = 'litewebp_github_release_v1';
