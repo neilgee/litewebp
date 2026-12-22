@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LiteWebP
  * Description: Resize and convert new image uploads to WebP before WordPress generates thumbnails. Existing media is untouched.
- * Version: 0.1.7
+ * Version: 0.1.8
  * Update URI: https://updates.wpbeaches.com/litewebp
  * Requires at least: 6.2
  * Requires PHP: 7.4
@@ -436,7 +436,7 @@ final class LiteWebP {
         <tr><td>GD WebP support</td><td><?php echo $gd?'Available':'Unavailable'; ?></td></tr>
         <tr><td>WordPress WebP support</td><td><?php echo wp_image_editor_supports(['mime_type'=>'image/webp'])?'Available':'Unavailable'; ?></td></tr>
         <tr><td>PHP memory limit</td><td><?php echo esc_html(ini_get('memory_limit')); ?></td></tr>
-        </tbody></table><p>LiteWebP 0.1.6</p></div>
+        </tbody></table><p>LiteWebP <?php echo esc_html(LiteWebP_Updates::VERSION); ?></p></div>
         <?php
     }
 }
@@ -447,7 +447,7 @@ LiteWebP::init();
  * No credentials, background auto-installation or site data sent.
  */
 final class LiteWebP_Updates {
-    const VERSION = '0.1.7';
+    const VERSION = '0.1.8';
     const SLUG = 'litewebp';
     const REPO = 'https://github.com/neilgee/litewebp';
     const CACHE = 'litewebp_github_release_v1';
@@ -455,6 +455,47 @@ final class LiteWebP_Updates {
     public static function init() {
         add_filter('update_plugins_updates.wpbeaches.com', array(__CLASS__, 'check'), 10, 4);
         add_filter('plugins_api', array(__CLASS__, 'details'), 10, 3);
+        add_filter('upgrader_source_selection', array(__CLASS__, 'preserve_update_directory'), 10, 4);
+    }
+
+    /**
+     * WordPress chooses the destination from the extracted directory name.
+     * Preserve the installed basename (including legacy GitHub ZIP folders)
+     * before the upgrader removes the old plugin or installs the new files.
+     */
+    public static function preserve_update_directory($source, $remote_source, $upgrader, $hook_extra) {
+        if (is_wp_error($source) || !($upgrader instanceof Plugin_Upgrader) ||
+            ($hook_extra['type'] ?? '') !== 'plugin' ||
+            ($hook_extra['action'] ?? '') !== 'update' ||
+            ($hook_extra['plugin'] ?? '') !== plugin_basename(__FILE__)) {
+            return $source;
+        }
+
+        $folder = dirname(plugin_basename(__FILE__));
+        // Only handle a normal single-directory plugin installation.
+        if (!preg_match('/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/D', $folder)) {
+            return new WP_Error('litewebp_update_directory', 'LiteWebP could not safely identify its installation directory.');
+        }
+
+        global $wp_filesystem;
+        $source_path = untrailingslashit($source);
+        $working_path = untrailingslashit($remote_source);
+        // Only move the extracted plugin folder inside this upgrade's working directory.
+        if (wp_normalize_path(dirname($source_path)) !== wp_normalize_path($working_path) ||
+            !$wp_filesystem->is_file(trailingslashit($source_path) . 'litewebp.php')) {
+            return new WP_Error('litewebp_update_package', 'LiteWebP update package has an unexpected directory structure.');
+        }
+        if (wp_basename($source_path) === $folder) {
+            return $source;
+        }
+
+        $target = trailingslashit($working_path) . $folder;
+        if ($wp_filesystem->exists($target) ||
+            !$wp_filesystem->move($source_path, $target, false) ||
+            !$wp_filesystem->is_file(trailingslashit($target) . 'litewebp.php')) {
+            return new WP_Error('litewebp_update_directory', 'LiteWebP could not preserve its installation directory. The update was stopped.');
+        }
+        return trailingslashit($target);
     }
 
     public static function check($update, $plugin_data, $plugin_file, $locales) {
