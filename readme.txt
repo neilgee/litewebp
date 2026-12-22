@@ -2,7 +2,7 @@
 Tags: webp, images, upload, resizing, performance
 Requires at least: 6.2
 Requires PHP: 7.4
-Stable tag: 0.1.7
+Stable tag: 0.1.8
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -19,6 +19,11 @@ Requires WordPress with an image editor that supports the requested output forma
 3. Configure maximum dimensions, quality and allowed formats.
 
 == Changelog ==
+= 0.1.8 =
+* Preserve the existing plugin directory during standard WordPress updates to prevent invalid plugin paths and unintended deactivation.
+* Document the one-time migration for legacy installations running older versions.
+* Correct the version displayed on the settings page.
+
 = 0.1.7 =
 * Let administrators dismiss the WebP fallback notice for their account on each site.
 * Keep the error visible when neither image editor supports WebP.

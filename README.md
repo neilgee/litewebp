@@ -44,13 +44,15 @@ wp plugin install https://github.com/neilgee/litewebp/releases/latest/download/l
 
 ### Updating an older installation
 
+**Before updating versions earlier than 0.1.8:** if the installed folder is named `litewebp-main` (or another nonstandard name), migrate it to `litewebp` first. Deactivate the old plugin, rename its folder only if `wp-content/plugins/litewebp` does not already exist, then reactivate `litewebp`. Settings are retained. If both folders exist, check which version is installed before removing any duplicate.
+
 ```bash
 wp plugin install https://github.com/neilgee/litewebp/releases/latest/download/litewebp.zip --force
 ```
 
 ### Future updates
 
-Versions 0.1.5 and later include a built-in GitHub update checker. Updates are available through the standard WordPress Plugins screen or WP-CLI:
+Versions 0.1.5 and later include a built-in GitHub update checker. From 0.1.8, the active plugin also preserves its existing installation folder during standard WordPress plugin upgrades; the official release ZIP uses `litewebp`. Always use the release ZIP rather than GitHub's source-code archive. Updates are available through the standard WordPress Plugins screen or WP-CLI:
 
 ```bash
 wp plugin update litewebp
